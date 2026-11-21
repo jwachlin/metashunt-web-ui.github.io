@@ -1,6 +1,6 @@
 import { MetaShuntSerial } from './webSerial.js';
 import { SampleStore, Decimator } from './sampleStore.js';
-import { freshModel, parseModel, simulateModel } from './powerModel.js';
+import { freshModel, freshRegulator, parseModel, simulateModel } from './powerModel.js';
 
 /* -------------------- DOM -------------------- */
 
@@ -212,7 +212,12 @@ function generateModel() {
     setVisibleRange([0, modelSim.time[modelSim.time.length - 1]]);
   }
   if (typeof updateDataUiState === 'function') updateDataUiState();
+  // New model = new selectable analysis source; refresh the dropdowns and all
+  // plots. replotCsv renders the primary plots even with no measurement data
+  // (model-only session), renderAnalysisPlots updates the four lower charts.
+  rebuildAnalysisSelectors();
   replotCsv();
+  renderAnalysisPlots();
 }
 
 function replotCsv() {
@@ -371,6 +376,7 @@ function cloneStageFrom(lastStage) {
 function buildThreadEditor(container, thread, onCommit, onAddStage, onRemove) {
   const block = mdlEl('div', 'mdl-block');
   const hdr = mdlEl('div', 'mdl-block-title');
+  hdr.append(mdlEl('span', 'mdl-tree-arrow', '↳'));
   const name = mdlInput('text', thread.name, v => { thread.name = v; onCommit(); });
   name.title = 'Thread Name'; name.style.width = '140px';
   const addS = mdlEl('button', 'mdl-add', '+ Add Stage');
@@ -403,6 +409,18 @@ function renderModelForm() {
 
   const root = mdlEl('div', null);
 
+  // Stackup breadcrumb: shows the hierarchy the blocks below build up.
+  const crumb = mdlEl('div', 'mdl-crumb');
+  const crumbArrow = () => mdlEl('span', 'mdl-crumb-arrow', '─▶');
+  crumb.append(
+    mdlEl('span', 'mdl-crumb-b', 'Battery'), crumbArrow(),
+    mdlEl('span', 'mdl-crumb-b', 'Regulators'), crumbArrow(),
+    mdlEl('span', 'mdl-crumb-b', 'Threads'), crumbArrow(),
+    mdlEl('span', 'mdl-crumb-b', 'Stages'), crumbArrow(),
+    mdlEl('span', 'mdl-crumb-b', 'Components')
+  );
+  root.appendChild(crumb);
+
   // System
   const sysBlock = mdlEl('div', 'mdl-block');
   sysBlock.appendChild(mdlEl('div', 'mdl-block-title', 'System'));
@@ -416,7 +434,10 @@ function renderModelForm() {
 
   // Battery
   const b = m.battery;
-  const batBlock = mdlEl('div', 'mdl-block');
+  if (!Array.isArray(b.regulators) || !b.regulators.length) {
+    b.regulators = [freshRegulator('3.3 V Rail')];  // normalize legacy/empty
+  }
+  const batBlock = mdlEl('div', 'mdl-block mdl-tree-root');
   batBlock.appendChild(mdlEl('div', 'mdl-block-title', 'Battery'));
   const batGrid = mdlEl('div', 'mdl-grid');
   batGrid.append(
@@ -430,10 +451,43 @@ function renderModelForm() {
   batBlock.appendChild(batGrid);
   root.appendChild(batBlock);
 
-  // Regulator
-  const reg = b.regulator;
-  const regBlock = mdlEl('div', 'mdl-block');
-  regBlock.appendChild(mdlEl('div', 'mdl-block-title', 'Regulator'));
+  // Regulators: parallel rails branching off the battery (tree rail below).
+  const regsBlock = mdlEl('div', 'mdl-block mdl-branch');
+  const regsHdr = mdlEl('div', 'mdl-block-title');
+  regsHdr.append(mdlEl('span', null, `Regulators (${b.regulators.length}, parallel from battery)`));
+  const addR = mdlEl('button', 'mdl-add', '+ Add Regulator');
+  addR.addEventListener('click', () => {
+    b.regulators.push(freshRegulator(`Regulator ${b.regulators.length + 1}`));
+    renderModelForm();
+  });
+  regsHdr.appendChild(addR);
+  regsBlock.appendChild(regsHdr);
+  const regsDiv = mdlEl('div', 'mdl-inner');
+  regsBlock.appendChild(regsDiv);
+  b.regulators.forEach((reg, ri) => buildRegulatorEditor(regsDiv, reg, ri, b, commit));
+  root.appendChild(regsBlock);
+
+  form.appendChild(root);
+}
+
+// One regulator rail: its fields, then the threads it feeds. Drawn as a branch
+// hanging off the battery rail (see .mdl-branch / .mdl-tree-arrow styles).
+function buildRegulatorEditor(container, reg, ri, battery, commit) {
+  const isLast = ri === battery.regulators.length - 1;
+  const block = mdlEl('div', 'mdl-block mdl-reg');
+  const hdr = mdlEl('div', 'mdl-block-title');
+  hdr.append(mdlEl('span', 'mdl-tree-arrow', isLast ? '└─▶' : '├─▶'));
+  const name = mdlInput('text', reg.name, v => { reg.name = v; });
+  name.title = 'Regulator Name'; name.style.width = '140px';
+  const rm = mdlEl('button', 'mdl-btn mdl-remove', '✕ Regulator');
+  rm.title = 'Remove Regulator';
+  rm.addEventListener('click', () => {
+    battery.regulators.splice(ri, 1);
+    renderModelForm();
+  });
+  hdr.append(name, rm);
+  block.appendChild(hdr);
+
   const regGrid = mdlEl('div', 'mdl-grid');
 
   const effField = mdlField('Efficiency (0-1)', mdlNum(reg.efficiency, 0.001, v => { reg.efficiency = Math.min(1, Math.max(0.001, v || 0.001)); }));
@@ -466,42 +520,42 @@ function renderModelForm() {
   qField.append(qLabel, qRow);
 
   regGrid.append(
-    mdlField('Name', mdlInput('text', reg.name, v => { reg.name = v; })),
     mdlField('Output Voltage (V)', mdlNum(reg.output_voltage, 0.001, v => { reg.output_voltage = Math.max(0.001, v || 0.001); })),
     mdlField('Type', typeSel),
     effField,
     qField
   );
   syncRegEfficiency();
-  regBlock.appendChild(regGrid);
-  root.appendChild(regBlock);
+  block.appendChild(regGrid);
 
-  // Threads
-  const thrBlock = mdlEl('div', 'mdl-block');
+  // Threads fed by this regulator (nested rail + ↳ markers).
+  const thrBlock = mdlEl('div', 'mdl-block mdl-branch');
   const thrHdr = mdlEl('div', 'mdl-block-title');
-  thrHdr.append(mdlEl('span', null, 'Threads'));
+  thrHdr.append(mdlEl('span', null, `Threads (${reg.threads.length})`));
   const addT = mdlEl('button', 'mdl-add', '+ Add Thread');
   addT.addEventListener('click', () => {
-    b.regulator.threads.push({ name: `Thread ${b.regulator.threads.length + 1}`, stages: [{ name: 'Stage', delta_t_sec: 1.0, components: [{ name: 'Component', mode_name: 'Active', current_ma: 1.0 }] }] });
+    reg.threads.push({ name: `Thread ${reg.threads.length + 1}`, stages: [{ name: 'Stage', delta_t_sec: 1.0, components: [{ name: 'Component', mode_name: 'Active', current_ma: 1.0 }] }] });
     renderModelForm();
   });
   thrHdr.appendChild(addT);
   thrBlock.appendChild(thrHdr);
   const threadsDiv = mdlEl('div', 'mdl-inner');
   thrBlock.appendChild(threadsDiv);
-  b.regulator.threads.forEach((th, i) => buildThreadEditor(threadsDiv, th, commit,
-    () => {
-      th.stages.push(cloneStageFrom(th.stages[th.stages.length - 1]));
-      renderModelForm();
-    },
-    () => {
-      b.regulator.threads.splice(i, 1);
-      renderModelForm();
-    }
-  ));
-  root.appendChild(thrBlock);
+  reg.threads.forEach((th, ti) => {
+    buildThreadEditor(threadsDiv, th, commit,
+      () => {
+        th.stages.push(cloneStageFrom(th.stages[th.stages.length - 1]));
+        renderModelForm();
+      },
+      () => {
+        reg.threads.splice(ti, 1);
+        renderModelForm();
+      }
+    );
+  });
+  block.appendChild(thrBlock);
 
-  form.appendChild(root);
+  container.appendChild(block);
 }
 
 /* -------------------- IMPORTED LOG LIST UI -------------------- */
@@ -581,7 +635,7 @@ const remove = document.createElement('button');
       panel.appendChild(row);
 
     // --- Wire controls ---
-    nameInput.addEventListener('change', () => { log.name = nameInput.value.trim() || log.name; nameInput.value = log.name; replotCsv(); });
+    nameInput.addEventListener('change', () => { log.name = nameInput.value.trim() || log.name; nameInput.value = log.name; rebuildAnalysisSelectors(); replotCsv(); });
 
     const applyT = (v) => { log.tOffset = v; tInput.value = v; replotCsv(); };
     tMinus.addEventListener('click', () => applyT(+(parseFloat(tInput.value) || 0) - CSV_T_STEP));
@@ -596,7 +650,9 @@ const remove = document.createElement('button');
     remove.addEventListener('click', () => {
       csvLogs = csvLogs.filter(l => l.id !== log.id);
       renderLogList();
+      rebuildAnalysisSelectors();
       replotCsv();
+      renderAnalysisPlots();
     });
 
     fit.addEventListener('click', () => {
@@ -727,8 +783,24 @@ function fmtTime(seconds) {
   return h > 0 ? `${h}h ${m}m ${s}s` : `${m}m ${s}s`;
 }
 
-// Cumulative-quantile (occupancy) data: % of time current >= each level.
-function cqData(ys, bins = 64) {
+// Per-sample time weights (area under the curve): each sample carries half of
+// the interval to each neighbor (central difference), so Σw = observed span.
+// This keeps bin statistics valid for non-uniform sampling (device-model
+// output, decimated logs) AND for constant-rate measurements alike.
+function timeWeights(xs) {
+  const n = xs.length;
+  const w = new Float64Array(n);
+  if (n === 1) { w[0] = 1; return w; }
+  for (let i = 1; i < n; i++) {
+    const dt = xs[i] - xs[i - 1];
+    if (dt > 0) { w[i - 1] += dt / 2; w[i] += dt / 2; }
+  }
+  return w;
+}
+
+// Cumulative-quantile (occupancy) data: % of TIME current >= each level,
+// weighted by area under the current curve rather than by sample count.
+function cqData(xs, ys, bins = 64) {
   if (!ys || !ys.length) return { levels: [], prob: [] };
   let lo = Infinity, hi = -Infinity;
   const n = ys.length;
@@ -739,25 +811,28 @@ function cqData(ys, bins = 64) {
   }
   let span = hi - lo || 1;
   if (span <= 0) span = 1;
+  const w = timeWeights(xs);
   const hist = new Float64Array(bins);
+  let total = 0;
   for (let i = 0; i < n; i++) {
     let b = Math.floor((ys[i] - lo) / span * bins);
     if (b < 0) b = 0; else if (b >= bins) b = bins - 1;
-    hist[b]++;
+    hist[b] += w[i];
+    total += w[i];
   }
   const levels = new Array(bins), prob = new Array(bins);
   let cum = 0;
   for (let b = bins - 1; b >= 0; b--) {
     cum += hist[b];
     levels[b] = lo + span * (b + 0.5) / bins;
-    prob[b] = (cum / n) * 100;
+    prob[b] = total > 0 ? (cum / total) * 100 : 0;
   }
   return { levels, prob };
 }
 
 function renderCq() {
-  const ys = currentAnalysisY();
-  const cq = cqData(ys);
+  const src = analysisSourceData('cq');
+  const cq = cqData(src.x, src.y);
   Plotly.react('plot-cq', [{
     x: cq.levels, y: cq.prob, mode: 'lines', fill: 'tozeroy', name: 'Occupancy'
   }],
@@ -770,7 +845,9 @@ function renderCq() {
 
 /* -------------------- HISTOGRAM -------------------- */
 
-function histData(ys, bins = 64) {
+// Time spent (seconds) with current in each bin — area-weighted, so the
+// result is valid for non-uniform sampling (model output, decimated logs).
+function histData(xs, ys, bins = 64) {
   if (!ys || !ys.length) return { edges: [], counts: [] };
   let lo = Infinity, hi = -Infinity;
   const n = ys.length;
@@ -781,11 +858,12 @@ function histData(ys, bins = 64) {
   }
   let span = hi - lo || 1;
   if (span <= 0) span = 1;
+  const w = timeWeights(xs);
   const hist = new Float64Array(bins);
   for (let i = 0; i < n; i++) {
     let b = Math.floor((ys[i] - lo) / span * bins);
     if (b < 0) b = 0; else if (b >= bins) b = bins - 1;
-    hist[b]++;
+    hist[b] += w[i];
   }
   const edges = new Array(bins + 1), counts = new Array(bins);
   for (let b = 0; b <= bins; b++) edges[b] = lo + span * b / bins;
@@ -794,8 +872,8 @@ function histData(ys, bins = 64) {
 }
 
 function renderHistogram() {
-  const ys = currentAnalysisY();
-  const h = histData(ys);
+  const src = analysisSourceData('hist');
+  const h = histData(src.x, src.y);
   Plotly.react('plot-hist', [{
     x: h.edges, y: h.counts, type: 'bar',
     marker: { color: 'rgba(79,70,229,0.5)', line: { color: '#4f46e5', width: 1 } },
@@ -804,14 +882,15 @@ function renderHistogram() {
     margin: { t: 16 },
     xaxis: { title: 'Current (µA)' },
     // Log scale so low-occupancy bins remain visible when a single bin dominates.
-    yaxis: { title: 'Samples', type: 'log' }
+    yaxis: { title: 'Time (s)', type: 'log' }
   }));
 }
 
 /* -------------------- CHARGE DISTRIBUTION -------------------- */
 
 // Portion of total charge (%) spent while current sits in each bin.
-// q += I(t) * dt accumulated per bin; normalized to sum to 100.
+// Trapezoidal I·Δt accumulated per bin (valid for non-uniform sampling);
+// normalized to sum to 100.
 function chargeHistData(xs, ys, bins = 48) {
   const n = xs.length;
   if (n < 2) return { centers: [], frac: [] };
@@ -829,8 +908,9 @@ function chargeHistData(xs, ys, bins = 48) {
   for (let i = 1; i < n; i++) {
     const dt = xs[i] - xs[i - 1];
     if (!(dt > 0)) continue;
-    const q = ys[i] * dt; // charge ∝ I·Δt  (µA·s)
-    let b = Math.floor((ys[i] - lo) / span * bins);
+    const im = (ys[i] + ys[i - 1]) / 2;  // trapezoid: mean current over Δt
+    const q = im * dt;                    // charge ∝ I·Δt  (µA·s)
+    let b = Math.floor((im - lo) / span * bins);
     if (b < 0) b = 0; else if (b >= bins) b = bins - 1;
     acc[b] += q;
     total += q;
@@ -846,7 +926,7 @@ function chargeHistData(xs, ys, bins = 48) {
 }
 
 function renderChargeDist() {
-  const src = currentAnalysisSource();
+  const src = analysisSourceData('cdist');
   const cd = chargeHistData(src.x, src.y);
   Plotly.react('plot-charge-dist', [{
     x: cd.centers, y: cd.frac, type: 'bar',
@@ -856,6 +936,43 @@ function renderChargeDist() {
     margin: { t: 16 },
     xaxis: { title: 'Current (µA)' },
     yaxis: { title: 'Portion of charge (%)', range: [0, 100], autorange: false }
+  }));
+}
+
+/* -------------------- BATTERY CHARGE (MODEL) -------------------- */
+
+// Remaining battery charge over the model run: only meaningful when the
+// shared analysis source IS the model, so the card is shown/hidden here.
+function renderBatt() {
+  const card = document.getElementById('card-batt');
+  if (!card) return;
+  const meta = analysisSourceMeta();
+  if (meta.kind !== 'model' || !modelSim || !deviceModel) {
+    card.style.display = 'none';
+    return;
+  }
+  card.style.display = '';
+
+  const v = dataInView({ x: modelSim.time, y: modelSim.battery_mAh });
+  const cap = deviceModel.battery.capacity_mAh || 1;
+  const soc = v.y.map(c => (c / cap) * 100);
+  Plotly.react('plot-batt', [
+    {
+      x: v.x, y: v.y, mode: 'lines', name: 'Remaining Charge (mAh)',
+      line: { color: '#16a34a', width: 2 }
+    },
+    {
+      x: v.x, y: soc, mode: 'lines', name: 'SOC (%)', yaxis: 'y2',
+      line: { color: '#16a34a', width: 1, dash: 'dot' }
+    }
+  ], themedLayout({
+    margin: { t: 16 },
+    xaxis: { title: 'Time (s)' },
+    yaxis: { title: 'Charge (mAh)' },
+    yaxis2: {
+      title: 'SOC (%)', overlaying: 'y', side: 'right', showgrid: false
+    },
+    legend: { orientation: 'h', y: -0.25 }
   }));
 }
 
@@ -909,26 +1026,31 @@ function fftSpectrum(xs) {
 }
 
 function renderFft() {
-  // FFT requires uniform, full-resolution sampling. Decimated data is neither:
-  // show an explanatory overlay instead of computing a meaningless spectrum.
-  if (decimEnabled && isViewingMemory) {
-    Plotly.react('plot-fft', [], themedLayout({
-      margin: { t: 16 },
-      xaxis: { title: 'Frequency (Hz)' },
-      yaxis: { title: 'Mag (µA)', type: 'log', range: [0, 1] },
-      annotations: [{
-        text: 'FFT Not Available for Decimated Data.<br>Zoom the Live View for Spectrum Analysis.',
-        showarrow: false, xref: 'paper', yref: 'paper',
-        x: 0.5, y: 0.5, xanchor: 'center', yanchor: 'middle',
-        font: { color: theme().muted, size: 13 }, align: 'center'
-      }]
-    }));
+  const src = analysisSourceData('fft');
+
+  // FFT requires uniform, full-resolution sampling.
+  // - Decimated measurement history is decimated (by design) and non-uniform.
+  // - Model output is event-driven (non-uniform) and imported logs are
+  //   decimated at import; neither can be meaningfully transformed.
+  // Show an explanatory overlay instead of a meaningless spectrum.
+  if (src.kind === 'meas' && decimEnabled && isViewingMemory) {
+    renderFftNote('FFT Not Available for Decimated Data.<br>Zoom the Live View for Spectrum Analysis.');
+    return;
+  }
+  if (src.kind === 'model' || src.kind === 'log') {
+    renderFftNote('FFT Requires Uniformly Sampled Data.<br>Unavailable for Model & Imported Log Sources.');
     return;
   }
 
-  const src = currentAnalysisSource();
   const n = src.x.length;
-  if (n < 8) return;
+  if (n < 8) {
+    Plotly.react('plot-fft', [], themedLayout({
+      margin: { t: 16 },
+      xaxis: { title: 'Frequency (Hz)' },
+      yaxis: { title: 'Mag (µA)', type: 'log' }
+    }));
+    return;
+  }
   const fs = fsPerSample(src.x);     // sampling rate estimate
   if (!fs) return;
   const { freq: binFreq, mag } = fftSpectrum(Float64Array.from(src.y));
@@ -941,6 +1063,21 @@ function renderFft() {
     margin: { t: 16 },
     xaxis: { title: 'Frequency (Hz)' },
     yaxis: { title: 'Mag (µA)', type: 'log' }
+  }));
+}
+
+// Empty spectrum with an explanatory note centered on the plot.
+function renderFftNote(text) {
+  Plotly.react('plot-fft', [], themedLayout({
+    margin: { t: 16 },
+    xaxis: { title: 'Frequency (Hz)' },
+    yaxis: { title: 'Mag (µA)', type: 'log', range: [0, 1] },
+    annotations: [{
+      text,
+      showarrow: false, xref: 'paper', yref: 'paper',
+      x: 0.5, y: 0.5, xanchor: 'center', yanchor: 'middle',
+      font: { color: theme().muted, size: 13 }, align: 'center'
+    }]
   }));
 }
 
@@ -976,24 +1113,119 @@ function dataInView(src) {
   return { x: fx, y: fy };
 }
 
-// Provides {x, y} for the analysis charts. Uses the full retained history
-// when viewing memory, otherwise the live window; then trimmed to the current
-// visible x-range so the analytics match what's zoomed on-screen.
-function currentAnalysisSource() {
-  let src;
-  if (isViewingMemory && curRows.length) {
-    const n = curRows.length;
-    const x = new Array(n), y = new Array(n);
-    for (let i = 0; i < n; i++) { x[i] = curRows.t[i]; y[i] = curRows.i[i]; }
-    src = { x, y };
-  } else {
-    src = { x: liveX, y: liveY };
+// ---- Shared data source selection (4 lower plots) ----
+// All four analysis plots draw from one selectable source: the measurement,
+// the device model, or any imported log. The selection is sticky; if the
+// chosen source has no data the plots fall back to the first available source.
+
+const ANALYSIS_KEYS = ['cq', 'hist', 'fft', 'cdist', 'batt'];
+let analysisSourceSel = 'meas';
+
+function sourceKey(s) { return s.kind === 'log' ? `log:${s.id}` : s.kind; }
+
+// Sources currently available for analysis, in display order.
+function analysisSourcesList() {
+  const list = [];
+  if (liveX.length || curRows.length) list.push({ kind: 'meas', label: 'Measurement' });
+  if (deviceModel && modelSim && modelSim.time.length > 1) {
+    list.push({ kind: 'model', label: `Model: ${deviceModel.name}` });
   }
-  return dataInView(src);
+  for (const log of csvLogs) {
+    if (log.x.length > 1) list.push({ kind: 'log', id: log.id, label: `Log: ${log.name}` });
+  }
+  return list;
 }
 
-function currentAnalysisY() {
-  return currentAnalysisSource().y;
+// Resolve the analysis source: honors the sticky selection, falls back to the
+// first available source when the selection has no data. The preference itself
+// is never auto-modified; the dropdown just mirrors what is resolved.
+function analysisSourceMeta() {
+  const list = analysisSourcesList();
+  const src = list.find(s => sourceKey(s) === analysisSourceSel) || list[0] || null;
+  const resolved = src ? sourceKey(src) : 'meas';
+  const sel = document.getElementById('srcSel-analysis');
+  if (sel && sel.value !== resolved) sel.value = resolved;
+  return src
+    ? { kind: src.kind, id: src.id !== undefined ? src.id : null, label: src.label }
+    : { kind: 'none', id: null, label: 'No Data' };
+}
+
+// {kind, label, x, y} for the selected source, trimmed to the visible x-range
+// so the analytics match what is zoomed on-screen (same rule as measurements).
+function analysisSourceData(key) {
+  const meta = analysisSourceMeta();
+  let x = [], y = [];
+  if (meta.kind === 'meas') {
+    if (isViewingMemory && curRows.length) {
+      const n = curRows.length;
+      x = new Array(n); y = new Array(n);
+      for (let i = 0; i < n; i++) { x[i] = curRows.t[i]; y[i] = curRows.i[i]; }
+    } else {
+      x = liveX; y = liveY;
+    }
+  } else if (meta.kind === 'model' && modelSim) {
+    x = modelSim.time; y = modelSim.current_uA;
+  } else if (meta.kind === 'log') {
+    const log = csvLogs.find(l => l.id === meta.id);
+    if (log) {
+      if (visibleRange) {
+        const [lo, hi] = visibleRange;
+        for (let i = 0; i < log.x.length; i++) {
+          const t = log.x[i] + log.tOffset;
+          if (t >= lo && t <= hi) { x.push(t); y.push(log.y[i]); }
+        }
+      } else {
+        x = log.x.map(v => v + log.tOffset);
+        y = log.y;
+      }
+    }
+  }
+  const v = dataInView({ x, y });
+  return { ...meta, x: v.x, y: v.y };
+}
+
+// Populate the shared source dropdown from currently available sources.
+// The sticky preference is only changed by the user; the dropdown displays
+// whichever source is actually resolved (preference or fallback).
+let lastSelectorSig = null;
+function selectorSignature() {
+  return analysisSourcesList().map(s => `${sourceKey(s)}:${s.label}`).join('|');
+}
+function rebuildAnalysisSelectors() {
+  lastSelectorSig = selectorSignature();
+  const sel = document.getElementById('srcSel-analysis');
+  if (!sel) return;
+  const list = analysisSourcesList();
+  sel.innerHTML = '';
+  if (!list.length) {
+    const op = document.createElement('option');
+    op.value = 'meas';
+    op.textContent = 'No Data';
+    sel.appendChild(op);
+    sel.disabled = true;
+    sel.value = 'meas';
+    return;
+  }
+  sel.disabled = false;
+  for (const s of list) {
+    const op = document.createElement('option');
+    op.value = sourceKey(s);
+    op.textContent = s.label;
+    sel.appendChild(op);
+  }
+  const resolved = analysisSourceMeta();
+  sel.value = resolved.kind === 'log' ? `log:${resolved.id}` : resolved.kind;
+}
+
+// A measurement can start (or a log be imported) at any time; keep the
+// dropdown's option set in sync whenever the available sources change. A
+// change also re-resolves the shared source, so re-render the analysis plots
+// (e.g. the battery card must hide once measurements become the source).
+function syncAnalysisSelectors() {
+  if (selectorSignature() !== lastSelectorSig) {
+    rebuildAnalysisSelectors();
+    renderAnalysisPlots();
+  }
 }
 
 // Subsets curRows to the visible window (as index ranges for store access).
@@ -1013,11 +1245,17 @@ function rowsInView() {
   return out;
 }
 
+function renderAnalysisPlot(key) {
+  if (key === 'cq') renderCq();
+  else if (key === 'hist') renderHistogram();
+  else if (key === 'fft') renderFft();
+  else if (key === 'cdist') renderChargeDist();
+  else if (key === 'batt') renderBatt();
+}
+
 function renderAnalysisPlots() {
-  renderCq();
-  renderHistogram();
-  renderChargeDist();
-  renderFft();
+  syncAnalysisSelectors();
+  for (const key of ANALYSIS_KEYS) renderAnalysisPlot(key);
   updateDataSourceHint();
 }
 
@@ -1036,11 +1274,7 @@ function scheduleAnalysis() {
   if (analysisDebounce) clearTimeout(analysisDebounce);
   analysisDebounce = setTimeout(() => {
     analysisDebounce = null;
-    renderCq();
-    renderHistogram();
-    renderChargeDist();
-    renderFft();
-    updateDataSourceHint();
+    renderAnalysisPlots();
   }, 120);
 }
 
@@ -1259,21 +1493,54 @@ function updateDataUiState() {
   }
 }
 
+// Update the subtitles that clarify which data source + scope each chart uses.
+// The primary Accumulated Charge plot always follows the measurement; the four
+// analysis plots share one selected source.
 function updateDataSourceHint() {
-  let scope;
+  let measScope;
   if (visibleRange) {
-    scope = `Visible ${visibleRange[0].toFixed(2)}–${visibleRange[1].toFixed(2)} s`;
+    measScope = `Visible ${visibleRange[0].toFixed(2)}–${visibleRange[1].toFixed(2)} s`;
   } else if (isViewingMemory && curRows.length > 0) {
-    scope = 'Entire record';
+    measScope = 'Entire record';
   } else {
-    scope = `Live (last ${WINDOW_S} s window)`;
+    measScope = `Live (last ${WINDOW_S} s window)`;
   }
-  if (decimEnabled && isViewingMemory && !visibleRange) scope += ' (decimated)';
-  if (hintCharge) hintCharge.textContent = `Charge — ${scope}`;
-  if (hintCq) hintCq.textContent = `Time above level — ${scope}`;
-  if (hintHist) hintHist.textContent = `Histogram — ${scope}`;
-  if (hintFft) hintFft.textContent = decimEnabled && isViewingMemory ? 'Spectrum — unavailable (decimated)' : `Spectrum — ${scope}`;
-  if (hintCDist) hintCDist.textContent = `Charge share — ${scope}`;
+  if (decimEnabled && isViewingMemory && !visibleRange) measScope += ' (decimated)';
+  if (hintCharge) hintCharge.textContent = `Charge — ${measScope}`;
+
+  const meta = analysisSourceMeta();
+  const hintEls = { cq: hintCq, hist: hintHist, fft: hintFft, cdist: hintCDist };
+  const hintBatt = document.getElementById('hint-batt');
+  let battScope = null;
+  if (meta.kind === 'model') {
+    battScope = visibleRange
+      ? `Visible ${visibleRange[0].toFixed(2)}–${visibleRange[1].toFixed(2)} s`
+      : 'Entire model run';
+    if (hintBatt) hintBatt.textContent = `${meta.label} — ${battScope}`;
+  } else if (hintBatt) {
+    hintBatt.textContent = 'Shown when a model is the selected source';
+  }
+  for (const key of ['cq', 'hist', 'fft', 'cdist']) {
+    const hintEl = hintEls[key];
+    if (!hintEl) continue;
+    let scope;
+    if (visibleRange) {
+      scope = `Visible ${visibleRange[0].toFixed(2)}–${visibleRange[1].toFixed(2)} s`;
+    } else if (meta.kind === 'meas') {
+      scope = (isViewingMemory && curRows.length > 0) ? 'Entire record' : `Live (last ${WINDOW_S} s window)`;
+    } else if (meta.kind === 'model') {
+      scope = 'Entire model run';
+    } else if (meta.kind === 'log') {
+      scope = 'Entire log';
+    } else {
+      scope = 'No data';
+    }
+    if (key === 'fft') {
+      if (meta.kind === 'meas' && decimEnabled && isViewingMemory && !visibleRange) scope = 'unavailable (decimated)';
+      else if (meta.kind === 'model' || meta.kind === 'log') scope = 'unavailable (non-uniform)';
+    }
+    hintEl.textContent = `${meta.label} — ${scope}`;
+  }
 }
 
 /* -------------------- REGION ANALYSIS -------------------- */
@@ -1335,7 +1602,14 @@ function computeRegionStats() {
 /* -------------------- PLOT RENDERING -------------------- */
 
 function renderWindow() {
-  if (liveX.length === 0) return;
+  // No live data yet (e.g., model-only session): still render the imported
+  // log / device-model overlays so Generate Model visibly updates the plots.
+  if (liveX.length === 0) {
+    renderPrimaryPair(visibleRange
+      ? { title: 'Time (s)', range: visibleRange, autorange: false }
+      : { title: 'Time (s)', autorange: true });
+    return;
+  }
   const latestT = liveX[liveX.length - 1];
   const cutoffT = Math.max(0, latestT - WINDOW_S);
 
@@ -1418,8 +1692,10 @@ function resetPlots() {
     ...modelChargeTraces()
   ], themedLayout({ ...layoutResetCharge, shapes: currentShapes('plot-charge') }));
 
+  Plotly.react('plot-cq', [{ x: [], y: [], mode: 'lines', fill: 'tozeroy', name: 'Occupancy' }],
+    themedLayout({ margin: { t: 16 }, xaxis: { title: 'Current (µA)' }, yaxis: { title: 'Time above level (%)', range: [0, 100], autorange: false } }));
   Plotly.react('plot-hist', [{ x: [], y: [], type: 'bar' }],
-    themedLayout({ margin: { t: 16 }, xaxis: { title: 'Current (µA)' }, yaxis: { title: 'Samples' } }));
+    themedLayout({ margin: { t: 16 }, xaxis: { title: 'Current (µA)' }, yaxis: { title: 'Time (s)', type: 'log' } }));
   Plotly.react('plot-charge-dist', [{ x: [], y: [], type: 'bar' }],
     themedLayout({ margin: { t: 16 }, xaxis: { title: 'Current (µA)' }, yaxis: { title: 'Portion of charge (%)', range: [0, 100], autorange: false } }));
   Plotly.react('plot-fft', [{ x: [], y: [], mode: 'lines', name: 'Spectrum' }],
@@ -1500,6 +1776,9 @@ let nextFlushDelay = FLUSH_MS;
 function flushTick() {
   const t0 = performance.now();
   tick++;
+
+  // Measurement arriving mid-session must appear in the source dropdown.
+  syncAnalysisSelectors();
 
   if (needsUpdate && liveX.length > 0 && !isViewingMemory) {
     needsUpdate = false;
@@ -1637,6 +1916,10 @@ function resetData() {
   isViewingMemory = false; // Release memory lock
   needsUpdate = false;
 
+  // New session: analysis plots follow the (fresh) measurement again.
+  analysisSourceSel = 'meas';
+  rebuildAnalysisSelectors();
+
   // Drop any zoom; return to default auto/sliding ranges.
   visibleRange = null;
   visibleYRange = null;
@@ -1717,8 +2000,10 @@ function parseCsvData(csvContent, name) {
   const log = csvLogs[csvLogs.length - 1];
   if (liveX.length) fitLogToLive(log, true);
 
+  rebuildAnalysisSelectors();
   if (isViewingMemory && curRows.length) renderMemory();
   else renderWindow();
+  renderAnalysisPlots();
 }
 
 /* -------------------- EXPORT -------------------- */
@@ -1746,7 +2031,8 @@ exportImgsBtn.addEventListener('click', async () => {
     { id: 'plot-cq', fn: 'occupancy' },
     { id: 'plot-hist', fn: 'distribution' },
     { id: 'plot-fft', fn: 'spectrum', needTrace: true },
-    { id: 'plot-charge-dist', fn: 'charge-share' }
+    { id: 'plot-charge-dist', fn: 'charge-share' },
+    { id: 'plot-batt', fn: 'battery-charge', needTrace: true }
   ];
   for (const s of specs) {
     const gd = document.getElementById(s.id);
@@ -1834,7 +2120,9 @@ document.addEventListener('DOMContentLoaded', () => {
     modelSim = null;
     modelArea.style.display = 'none';
     modelPlaceholder.style.display = '';
+    rebuildAnalysisSelectors();
     replotCsv();
+    renderAnalysisPlots();
   }
 
   addModelBtn.addEventListener('click', () => {
@@ -1924,13 +2212,11 @@ document.addEventListener('DOMContentLoaded', () => {
     document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
     themeToggle.textContent = dark ? 'Light' : 'Dark';
     try { localStorage.setItem('metashunt-theme', dark ? 'dark' : 'light'); } catch (e) {}
-    // Re-render charts so Plotly follows the theme colors.
-    // renderWindow/renderMemory return early on empty data, so for an
-    // idle/empty state fall back to resetPlots (which re-themes the shells).
+    // Re-render charts so Plotly follows the theme colors. renderWindow also
+    // handles the no-measurement case (renders model/log overlays only).
     if (isViewingMemory && curRows.length) renderMemory();
-    else if (liveX.length) { needsUpdate = false; renderWindow(); }
-    else resetPlots();
-    renderCq(); renderHistogram(); renderChargeDist(); renderFft();
+    else { needsUpdate = false; renderWindow(); }
+    renderAnalysisPlots();
   };
   themeToggle.addEventListener('click', () => {
     const dark = document.documentElement.getAttribute('data-theme') === 'dark';
@@ -2000,7 +2286,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }], themedLayout({
     margin: { t: 16 },
     xaxis: { title: 'Current (µA)' },
-    yaxis: { title: 'Samples' }
+    yaxis: { title: 'Time (s)', type: 'log' }
   }), { displaylogo: false, responsive: true });
 
   Plotly.newPlot('plot-fft', [{
@@ -2019,6 +2305,15 @@ document.addEventListener('DOMContentLoaded', () => {
     margin: { t: 16 },
     xaxis: { title: 'Current (µA)' },
     yaxis: { title: 'Portion of charge (%)', range: [0, 100], autorange: false }
+  }), { displaylogo: false, responsive: true });
+
+  Plotly.newPlot('plot-batt', [{
+    x: [], y: [], mode: 'lines', name: 'Remaining Charge (mAh)'
+  }], themedLayout({
+    margin: { t: 16 },
+    xaxis: { title: 'Time (s)' },
+    yaxis: { title: 'Charge (mAh)' },
+    yaxis2: { title: 'SOC (%)', overlaying: 'y', side: 'right', showgrid: false }
   }), { displaylogo: false, responsive: true });
 
   /* -------------------- START / STOP -------------------- */
@@ -2088,6 +2383,16 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   /* -------------------- ANALYSIS CONTROLS -------------------- */
+
+  // Shared data-source selector: drives all four analysis plots at once.
+  const srcSel = document.getElementById('srcSel-analysis');
+  if (srcSel) {
+    srcSel.addEventListener('change', () => {
+      analysisSourceSel = srcSel.value;
+      renderAnalysisPlots();
+    });
+  }
+  rebuildAnalysisSelectors();
 
   const batteryInput  = document.getElementById('batteryMah');
   const regionBtn     = document.getElementById('regionBtn');
@@ -2288,5 +2593,6 @@ document.addEventListener('DOMContentLoaded', () => {
   onTriggerChange();
   updateLabelBtnState();
   renderLogList();
+  rebuildAnalysisSelectors();
   updateDataUiState();
 });

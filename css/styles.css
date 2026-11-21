@@ -59,9 +59,13 @@
 }
 
 * { box-sizing: border-box; }
-html, body { height: 100%; }
+/* html keeps a viewport-height reference, but body must grow with content:
+   a height-capped body would clip how far position:sticky children (topbar,
+   measurement bar) can travel before being pushed out of view. */
+html { height: 100%; }
 body {
   margin: 0;
+  min-height: 100%;
   background: var(--bg);
   color: var(--text);
   font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
@@ -330,6 +334,21 @@ button.demo:disabled { opacity: 0.45; cursor: not-allowed; }
 
 /* Device model builder */
 .model-status { font-size: 12px; color: var(--muted); margin-bottom: 8px; white-space: pre-wrap; }
+/* Stackup breadcrumb: Battery ─▶ Regulators ─▶ Threads ─▶ Stages ─▶ Components */
+.mdl-crumb {
+  font-size: 11px; color: var(--muted); margin: 0 0 10px;
+  letter-spacing: 0.02em; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.mdl-crumb-b {
+  background: var(--chip); border: 1px solid var(--border); border-radius: 999px;
+  padding: 2px 10px; font-weight: 600; color: var(--text);
+}
+.mdl-crumb .mdl-crumb-arrow { color: var(--acc); font-weight: 600; }
+/* Tree connectors: regulators hang off the battery rail, threads off each rail */
+.mdl-tree-root { position: relative; }
+.mdl-branch { position: relative; }
+.mdl-branch > .mdl-inner { margin-left: 10px; padding-left: 14px; }
+.mdl-tree-arrow { color: var(--acc); font-weight: 600; margin-right: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
 .mdl-block {
   border: 1px solid var(--border); border-radius: 10px;
   padding: 10px 12px; margin-bottom: 8px; background: color-mix(in srgb, var(--card) 96%, var(--bg-soft));
@@ -381,6 +400,31 @@ button.demo:disabled { opacity: 0.45; cursor: not-allowed; }
 }
 .card-head h3 { margin: 0; font-size: 14px; font-weight: 600; }
 .card-head .hint { font-size: 11px; color: var(--muted); }
+
+/* Shared data-source selector for the four analysis plots */
+.analysis-src-row {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 2px;
+}
+.analysis-src-row label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.src-select {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 3px 8px;
+  background: var(--card);
+  color: var(--text);
+  font-size: 12px;
+  max-width: 240px;
+}
 
 .plot { width: 100%; }
 .plot.primary { height: 460px; }

@@ -26,6 +26,17 @@ export function freshThread(name = 'Thread') {
   return { name, stages: [freshStage()] };
 }
 
+export function freshRegulator(name = 'Regulator') {
+  return {
+    name,
+    output_voltage: 3.3,
+    is_switching: true,
+    efficiency: 0.9,
+    quiescent_current_ma: 0.01,
+    threads: [freshThread('Thread 1')]
+  };
+}
+
 export function freshModel() {
   return {
     name: 'Device Model',
@@ -37,14 +48,9 @@ export function freshModel() {
       capacity_mAh: 1000,
       initial_charge_mAh: 800,
       internal_resistance_ohm: 0.1,
-      regulator: {
-        name: '3.3 V Rail',
-        output_voltage: 3.3,
-        is_switching: true,
-        efficiency: 0.9,
-        quiescent_current_ma: 0.01,
-        threads: [freshThread('Thread 1')]
-      }
+      // Multiple regulators run in parallel from the same battery, one per
+      // subsystem (e.g. 3.3 V logic rail + 1.8 V radio rail).
+      regulators: [freshRegulator('3.3 V Rail')]
     }
   };
 }
@@ -110,12 +116,20 @@ function cleanRegulator(r) {
 
 function cleanBattery(b) {
   if (!b || typeof b !== 'object') return null;
-  const regulator = cleanRegulator(b.regulator);
+  // New format: regulators[] (parallel rails from one battery). Legacy models
+  // with a single `regulator` object are accepted and wrapped into the array.
+  let regulators = [];
+  if (Array.isArray(b.regulators)) {
+    regulators = b.regulators.map(cleanRegulator).filter(Boolean);
+  } else if (b.regulator) {
+    const r = cleanRegulator(b.regulator);
+    if (r) regulators = [r];
+  }
   const capacity_mAh = numGt0(b.capacity_mAh);
   const initial_charge_mAh = numGe0(b.initial_charge_mAh);
   const internal_resistance_ohm = numGe0(b.internal_resistance_ohm);
   const number_cells = numGt0(b.number_cells);
-  if (!regulator || capacity_mAh === null || initial_charge_mAh === null ||
+  if (!regulators.length || capacity_mAh === null || initial_charge_mAh === null ||
       internal_resistance_ohm === null || number_cells === null) return null;
   if (initial_charge_mAh > capacity_mAh) return null;
   const type = b.type === 'coin-cell' ? 'coin-cell' : 'li-ion';
@@ -126,7 +140,7 @@ function cleanBattery(b) {
     capacity_mAh,
     initial_charge_mAh,
     internal_resistance_ohm,
-    regulator
+    regulators
   };
 }
 
@@ -138,7 +152,7 @@ export function parseModel(json) {
     const sim_time_sec = numGt0(m.sim_time_sec);
     const battery = cleanBattery(m.battery);
     if (sim_time_sec === null) return { ok: false, error: 'Model is missing a valid "sim_time_sec".' };
-    if (!battery) return { ok: false, error: 'Model is missing a valid "battery" with a regulator and at least one thread.' };
+    if (!battery) return { ok: false, error: 'Model is missing a valid "battery" with at least one regulator (and thread).' };
     return {
       ok: true,
       model: {
@@ -165,37 +179,31 @@ function cellVoltageV(chem, socPct, loadMa, internalResistanceOhm) {
   return v;
 }
 
-// Current from a regulator given its threads' active stages.
-function regulatorOutputCurrentMa(threads) {
-  let total = 0;
-  for (const thread of threads) {
-    const stage = thread.stages[thread._stageIndex % thread.stages.length];
-    for (const c of stage.components) total += c.current_ma;
-  }
-  return total;
-}
-
-// Simulate the model. Returns { time[], current_uA[], charge_uAh[] } square pulses.
+// Simulate the model. Returns { time[], current_uA[], charge_uAh[],
+// battery_mAh[] } square pulses; battery_mAh is the remaining cell charge
+// (whole battery, all regulators included) at each event edge.
 export function simulateModel(model) {
   const battery = model.battery;
-  const regulator = battery.regulator;
+  const regulators = battery.regulators;
   const chem = battery.type === 'coin-cell' ? COIN_CELL : LI_ION;
 
-  // Threads advance with their own stage cycle.
-  const threads = regulator.threads.map(t => ({
-    stages: t.stages,
-    _stageIndex: 0,
-    _nextChange: t.stages[0].delta_t_sec
-  }));
+  // Threads of ALL regulators advance on one shared event timeline; each
+  // regulator's draw is computed from its own threads' active stages.
+  const threads = [];
+  regulators.forEach((reg, ri) => {
+    reg.threads.forEach(t => {
+      threads.push({ reg: ri, stages: t.stages, _stageIndex: 0, _nextChange: t.stages[0].delta_t_sec });
+    });
+  });
 
-  const times = [], curUa = [], chgUAh = [];
+  const times = [], curUa = [], chgUAh = [], battMah = [];
   let t = 0;
   let chargeMah = battery.initial_charge_mAh;
   let cumUAh = 0;
   const tEnd = model.sim_time_sec;
 
   while (t < tEnd) {
-    // Next event = next thread stage change.
+    // Next event = next thread stage change (any regulator).
     let dt = Infinity;
     for (const th of threads) {
       const d = th._nextChange - t;
@@ -204,15 +212,29 @@ export function simulateModel(model) {
     if (!Number.isFinite(dt) || dt <= 0) dt = 1e-6;
     if (dt > tEnd - t) dt = tEnd - t;
 
-    const outCurMa = regulatorOutputCurrentMa(threads);
-    // Battery voltage depends on SOC and internal resistance (uses output current).
-    const v = cellVoltageV(chem, (chargeMah / battery.capacity_mAh) * 100.0, outCurMa, battery.internal_resistance_ohm) * battery.number_cells;
-    let srcMa;
-    // Quiescent current is drawn by the regulator itself, before per-rail math.
-    if (regulator.is_switching) srcMa = regulator.quiescent_current_ma + (regulator.output_voltage / (v * regulator.efficiency)) * outCurMa;
-    else srcMa = regulator.quiescent_current_ma + outCurMa;
+    // Per-regulator output current from its own threads' active stages.
+    const outPerReg = regulators.map(() => 0);
+    for (const th of threads) {
+      const stage = th.stages[th._stageIndex % th.stages.length];
+      for (const c of stage.components) outPerReg[th.reg] += c.current_ma;
+    }
+    const outTotalMa = outPerReg.reduce((a, b) => a + b, 0);
 
-    times.push(t); curUa.push(srcMa * 1000.0); chgUAh.push(cumUAh);
+    // Battery voltage depends on SOC and internal resistance (total load).
+    const v = cellVoltageV(chem, (chargeMah / battery.capacity_mAh) * 100.0, outTotalMa, battery.internal_resistance_ohm) * battery.number_cells;
+
+    // Each regulator draws quiescent + its converted/linear share from the
+    // battery; the sum is the total battery current.
+    let srcMa = 0;
+    regulators.forEach((reg, ri) => {
+      if (reg.is_switching) {
+        srcMa += reg.quiescent_current_ma + (reg.output_voltage / (v * reg.efficiency)) * outPerReg[ri];
+      } else {
+        srcMa += reg.quiescent_current_ma + outPerReg[ri];
+      }
+    });
+
+    times.push(t); curUa.push(srcMa * 1000.0); chgUAh.push(cumUAh); battMah.push(chargeMah);
 
     t += dt;
 
@@ -222,11 +244,11 @@ export function simulateModel(model) {
     if (chargeMah <= 0) { chargeMah = 0; }
     cumUAh += (srcMa * 1000.0) * dt / 3600.0;
 
-    times.push(t); curUa.push(srcMa * 1000.0); chgUAh.push(cumUAh);
+    times.push(t); curUa.push(srcMa * 1000.0); chgUAh.push(cumUAh); battMah.push(chargeMah);
 
     if (chargeMah <= 0) break;
 
-    // Advance thread stages that crossed their boundary.
+    // Advance thread stages (any regulator) that crossed their boundary.
     for (const th of threads) {
       if (t >= th._nextChange - 1e-7) {
         th._stageIndex += 1;
@@ -235,5 +257,5 @@ export function simulateModel(model) {
     }
   }
 
-  return { time: times, current_uA: curUa, charge_uAh: chgUAh };
+  return { time: times, current_uA: curUa, charge_uAh: chgUAh, battery_mAh: battMah };
 }
